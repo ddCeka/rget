@@ -183,6 +183,15 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "android")]
+    if env::var_os("SSL_CERT_FILE").is_none() {
+        let termux_cert = Path::new("/data/data/com.termux/files/usr/etc/tls/cert.pem");
+        if termux_cert.exists() {
+            // SAFETY: Called once at startup before spawning background tasks
+            unsafe { env::set_var("SSL_CERT_FILE", termux_cert) };
+        }
+    }
+
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {

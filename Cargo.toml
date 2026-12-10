@@ -7,6 +7,10 @@ description = "A simple downloader written in Rust"
 license = "MIT"
 repository = "https://github.com/ddCeka/rget"
 
+[features]
+default = []
+vendored-tls = ["reqwest/native-tls-vendored"]
+
 [dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "charset"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "time"] }
