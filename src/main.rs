@@ -9,15 +9,47 @@ use reqwest::{Client, StatusCode};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
-fn to_mb(bytes: u64) -> f64 {
-    bytes as f64 / 1024.0 / 1024.0
+fn terminal_width() -> usize {
+    #[cfg(unix)]
+    unsafe {
+        let mut winsize: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut winsize) == 0
+            && winsize.ws_col > 0
+        {
+            return winsize.ws_col as usize;
+        }
+    }
+    45
 }
 
-fn to_kb(bytes: u64) -> f64 {
-    bytes as f64 / 1024.0
+fn format_bytes_compact(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1}G", b / GB)
+    } else if b >= MB {
+        format!("{:.1}M", b / MB)
+    } else if b >= KB {
+        format!("{:.0}K", b / KB)
+    } else {
+        format!("{}B", bytes)
+    }
 }
 
-fn format_eta(seconds: f64) -> String {
+fn format_speed_compact(bytes_per_sec: f64) -> String {
+    if bytes_per_sec <= 0.0 || !bytes_per_sec.is_finite() {
+        "--".to_string()
+    } else if bytes_per_sec >= 1024.0 * 1024.0 {
+        format!("{:.1}M/s", bytes_per_sec / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0}K/s", bytes_per_sec / 1024.0)
+    }
+}
+
+fn format_eta_compact(seconds: f64) -> String {
     if !seconds.is_finite() || seconds < 0.0 {
         return "--:--".to_string();
     }
@@ -27,30 +59,17 @@ fn format_eta(seconds: f64) -> String {
     let seconds = secs % 60;
 
     if hours > 0 {
-        format!("{:02}h:{:02}m:{:02}s", hours, minutes, seconds)
+        format!("{}h{:02}m", hours, minutes)
     } else if minutes > 0 {
-        format!("{:02}m:{:02}s", minutes, seconds)
+        format!("{}:{:02}", minutes, seconds)
     } else {
-        format!("{:02}s", seconds)
-    }
-}
-
-fn format_speed(bytes_per_sec: f64) -> String {
-    if bytes_per_sec <= 0.0 || !bytes_per_sec.is_finite() {
-        "…".to_string()
-    } else if bytes_per_sec >= 1024.0 * 1024.0 {
-        format!("{:.2} MB/s", bytes_per_sec / (1024.0 * 1024.0))
-    } else {
-        format!("{:.0} KB/s", to_kb(bytes_per_sec as u64))
+        format!("{}s", seconds)
     }
 }
 
 fn extract_filename(url: &str) -> Option<&str> {
     let without_query = url.split(['?', '#']).next()?;
-    without_query
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
+    without_query.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
 fn print_usage() {
@@ -67,29 +86,52 @@ fn print_usage() {
 }
 
 fn render_progress(downloaded: u64, total_size: Option<u64>, speed: f64) {
-    let speed_str = format_speed(speed);
+    let width = terminal_width();
+    let speed_str = format_speed_compact(speed);
     print!("\r\x1b[2K");
 
     match total_size {
         Some(total) if total > 0 => {
-            let percent = (downloaded as f64 / total as f64 * 100.0).min(100.0);
+            let ratio = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+            let percent = (ratio * 100.0) as u8;
             let remaining = total.saturating_sub(downloaded);
             let eta = if speed > 0.0 {
                 remaining as f64 / speed
             } else {
                 f64::INFINITY
             };
-            print!(
-                "{:.2}% ({:.2}/{:.2} MB) {} | ETA: {}",
+
+            let stats = format!(
+                "{:>3}% {}/{} {} {}",
                 percent,
-                to_mb(downloaded),
-                to_mb(total),
+                format_bytes_compact(downloaded),
+                format_bytes_compact(total),
                 speed_str,
-                format_eta(eta)
+                format_eta_compact(eta)
             );
+
+            let overhead = stats.len() + 2;
+            if width > overhead + 6 {
+                let bar_width = (width - overhead).min(24);
+                let filled = (ratio * bar_width as f64).round() as usize;
+                let empty = bar_width.saturating_sub(filled);
+                print!("{}{} {}", "█".repeat(filled), "░".repeat(empty), stats);
+            } else {
+                let ultra_compact = format!(
+                    "{:>3}% {} {}",
+                    percent,
+                    format_bytes_compact(downloaded),
+                    speed_str
+                );
+                print!(
+                    "{}",
+                    &ultra_compact[..ultra_compact.len().min(width.saturating_sub(1))]
+                );
+            }
         }
         _ => {
-            print!("{:.2} MB downloaded | {}", to_mb(downloaded), speed_str);
+            let line = format!("{} | {}", format_bytes_compact(downloaded), speed_str);
+            print!("{}", &line[..line.len().min(width.saturating_sub(1))]);
         }
     }
     let _ = io::stdout().flush();
@@ -132,7 +174,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Starting download from: {}", url);
     if start > 0 {
-        println!("Found existing file ({} bytes), attempting resume...", start);
+        println!(
+            "Found existing file ({} bytes), attempting resume...",
+            start
+        );
     }
 
     let client = Client::builder()
@@ -145,11 +190,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         request = request.header(RANGE, format!("bytes={}-", start));
     }
 
-    let mut response = request.send().await?;
+    let response = request.send().await?;
     let status = response.status();
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE && start > 0 {
-        println!("Server reports file is already completely downloaded ({} bytes).", start);
+        println!(
+            "Server reports file is already completely downloaded ({} bytes).",
+            start
+        );
         return Ok(());
     }
 
@@ -194,6 +242,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_downloaded = downloaded;
     let mut current_speed = 0.0;
 
+    let mut response = response;
     while let Some(chunk) = response.chunk().await? {
         writer.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
