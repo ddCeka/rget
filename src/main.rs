@@ -294,7 +294,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut initial_start = match fs::metadata(&path_obj).await {
         Ok(meta) if meta.is_file() => meta.len(),
         Ok(_) => {
-            return Err(format!("'{}' exists and is not a regular file", path_obj.display()).into());
+            return Err(
+                format!("'{}' exists and is not a regular file", path_obj.display()).into(),
+            );
         }
         Err(_) => 0,
     };
