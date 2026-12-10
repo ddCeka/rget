@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/ddCeka/rget"
 
 [dependencies]
-reqwest = { version = "0.12", features = ["stream"] }
+reqwest = { version = "0.13", features = ["stream", "native-tls"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
 
