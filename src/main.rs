@@ -8,6 +8,10 @@ use reqwest::header::{CONTENT_LENGTH, RANGE};
 use reqwest::{Client, StatusCode};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::time::sleep;
+
+const MAX_RETRIES: u32 = 5;
+const INITIAL_BACKOFF_SECS: u64 = 2;
 
 fn terminal_width() -> usize {
     #[cfg(unix)]
@@ -94,6 +98,12 @@ fn extract_filename(url: &str) -> Option<&str> {
     without_query.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
 fn print_usage() {
     eprintln!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     eprintln!("  {}", env!("CARGO_PKG_DESCRIPTION"));
@@ -106,8 +116,8 @@ fn print_usage() {
     eprintln!("  -V, --version  Show version information");
     eprintln!();
     eprintln!("Examples:");
-    eprintln!("  rget https://example.com");
-    eprintln!("  rget https://example.com ./downloads/archive.tar.gz");
+    eprintln!("  rget https://example.com/file.zip");
+    eprintln!("  rget https://example.com/file.zip ./downloads/archive.zip");
     eprintln!();
 }
 
@@ -201,58 +211,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let path_obj = Path::new(&path);
-    let mut start = fs::metadata(path_obj).await.map(|m| m.len()).unwrap_or(0);
+    let initial_start = fs::metadata(path_obj).await.map(|m| m.len()).unwrap_or(0);
+    let mut downloaded = initial_start;
 
     let width = terminal_width();
     println!("From: {}", truncate_middle(url, width.saturating_sub(6)));
-    if start > 0 {
+    let display_path = path_obj.display().to_string();
+    println!(
+        "Saving to: {}",
+        truncate_middle(&display_path, width.saturating_sub(11))
+    );
+    if downloaded > 0 {
         println!(
             "Found existing file ({}), attempting resume...",
-            format_bytes_compact(start)
+            format_bytes_compact(downloaded)
         );
     }
-
-    let client = Client::builder()
-        .tcp_keepalive(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
-
-    let mut request = client.get(url);
-    if start > 0 {
-        request = request.header(RANGE, format!("bytes={}-", start));
-    }
-
-    let mut response = request.send().await?;
-    let status = response.status();
-
-    if status == StatusCode::RANGE_NOT_SATISFIABLE && start > 0 {
-        println!(
-            "Server reports file is already completely downloaded ({} bytes).",
-            start
-        );
-        return Ok(());
-    }
-
-    if !status.is_success() {
-        return Err(format!("Server returned HTTP {}", status).into());
-    }
-
-    let mut should_truncate = false;
-    if start > 0 && status == StatusCode::OK {
-        println!("Server does not support resume (HTTP 200); restarting from byte 0.");
-        start = 0;
-        should_truncate = true;
-    } else if status == StatusCode::PARTIAL_CONTENT {
-        println!("Resuming from byte {}", start);
-    }
-
-    let content_length = response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-
-    let total_size = content_length.map(|len| start + len);
 
     if let Some(parent) = path_obj.parent()
         && !parent.as_os_str().is_empty()
@@ -260,66 +234,187 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(parent).await?;
     }
 
-    let mut open_opts = OpenOptions::new();
-    open_opts.create(true).write(true);
-    if should_truncate || start == 0 {
-        open_opts.truncate(true);
-    } else {
-        open_opts.append(true);
-    }
+    let client = Client::builder()
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()?;
 
-    let file = open_opts.open(path_obj).await?;
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-
-    let width = terminal_width();
-    let display_path = path_obj.display().to_string();
-    println!(
-        "Saving to: {}",
-        truncate_middle(&display_path, width.saturating_sub(11))
-    );
-
-    let mut downloaded = start;
     let start_time = Instant::now();
-    let mut last_ui_update = Instant::now();
-    let mut last_speed_check = Instant::now();
-    let mut last_downloaded = downloaded;
-    let mut current_speed = 0.0;
+    let mut total_size: Option<u64> = None;
+    let mut attempt: u32 = 0;
 
-    while let Some(chunk) = response.chunk().await? {
-        writer.write_all(&chunk).await?;
-        downloaded += chunk.len() as u64;
-
-        let now = Instant::now();
-        let speed_elapsed = now.duration_since(last_speed_check).as_secs_f64();
-        if speed_elapsed >= 0.5 {
-            let delta = downloaded - last_downloaded;
-            let instant_speed = delta as f64 / speed_elapsed;
-            current_speed = if current_speed == 0.0 {
-                instant_speed
-            } else {
-                current_speed * 0.7 + instant_speed * 0.3
-            };
-            last_speed_check = now;
-            last_downloaded = downloaded;
+    loop {
+        let mut request = client.get(url);
+        if downloaded > 0 {
+            request = request.header(RANGE, format!("bytes={}-", downloaded));
         }
 
-        if now.duration_since(last_ui_update) >= Duration::from_millis(100) {
-            render_progress(downloaded, total_size, current_speed);
-            last_ui_update = now;
+        let response = match request.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    return Err(format!("Failed after {} retries: {}", MAX_RETRIES, err).into());
+                }
+                let delay = Duration::from_secs(INITIAL_BACKOFF_SECS * (1 << (attempt - 1)));
+                print!("\r\x1b[2K");
+                eprintln!(
+                    "Connection error ({}). Retrying in {}s ({}/{})...",
+                    err,
+                    delay.as_secs(),
+                    attempt,
+                    MAX_RETRIES
+                );
+                sleep(delay).await;
+                continue;
+            }
+        };
+
+        let status = response.status();
+
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && downloaded > 0 {
+            println!(
+                "Server reports file is already completely downloaded ({}).",
+                format_bytes_compact(downloaded)
+            );
+            return Ok(());
+        }
+
+        if !status.is_success() {
+            if is_retryable_status(status) {
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    return Err(format!(
+                        "Server returned HTTP {} after {} retries",
+                        status, MAX_RETRIES
+                    )
+                    .into());
+                }
+                let delay = Duration::from_secs(INITIAL_BACKOFF_SECS * (1 << (attempt - 1)));
+                print!("\r\x1b[2K");
+                eprintln!(
+                    "Server returned HTTP {}. Retrying in {}s ({}/{})...",
+                    status,
+                    delay.as_secs(),
+                    attempt,
+                    MAX_RETRIES
+                );
+                sleep(delay).await;
+                continue;
+            }
+            return Err(format!("Server returned HTTP {}", status).into());
+        }
+
+        let mut should_truncate = false;
+        if downloaded > 0 && status == StatusCode::OK {
+            println!("Server does not support resume (HTTP 200); restarting from byte 0.");
+            downloaded = 0;
+            should_truncate = true;
+        }
+
+        let content_length = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+
+        if let Some(len) = content_length {
+            total_size = Some(downloaded + len);
+        }
+
+        let mut open_opts = OpenOptions::new();
+        open_opts.create(true).write(true);
+        if should_truncate || downloaded == 0 {
+            open_opts.truncate(true);
+        } else {
+            open_opts.append(true);
+        }
+
+        let file = open_opts.open(path_obj).await?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+
+        let mut last_ui_update = Instant::now();
+        let mut last_speed_check = Instant::now();
+        let mut last_downloaded = downloaded;
+        let mut current_speed = 0.0;
+        let mut bytes_this_attempt: u64 = 0;
+
+        let mut response = response;
+        let stream_result: Result<(), reqwest::Error> = loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(io_err) = writer.write_all(&chunk).await {
+                        return Err(io_err.into());
+                    }
+                    let chunk_len = chunk.len() as u64;
+                    downloaded += chunk_len;
+                    bytes_this_attempt += chunk_len;
+
+                    if bytes_this_attempt >= 64 * 1024 {
+                        attempt = 0;
+                    }
+
+                    let now = Instant::now();
+                    let speed_elapsed = now.duration_since(last_speed_check).as_secs_f64();
+                    if speed_elapsed >= 0.5 {
+                        let delta = downloaded - last_downloaded;
+                        let instant_speed = delta as f64 / speed_elapsed;
+                        current_speed = if current_speed == 0.0 {
+                            instant_speed
+                        } else {
+                            current_speed * 0.7 + instant_speed * 0.3
+                        };
+                        last_speed_check = now;
+                        last_downloaded = downloaded;
+                    }
+
+                    if now.duration_since(last_ui_update) >= Duration::from_millis(100) {
+                        render_progress(downloaded, total_size, current_speed);
+                        last_ui_update = now;
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            }
+        };
+
+        writer.flush().await?;
+
+        match stream_result {
+            Ok(()) => {
+                let elapsed = start_time.elapsed().as_secs_f64();
+                let session_bytes = downloaded.saturating_sub(initial_start);
+                let avg_speed = if elapsed > 0.0 {
+                    session_bytes as f64 / elapsed
+                } else {
+                    0.0
+                };
+                render_progress(downloaded, total_size.or(Some(downloaded)), avg_speed);
+                println!("\nDownload complete in {:.2}s!", elapsed);
+                return Ok(());
+            }
+            Err(err) => {
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    return Err(format!(
+                        "Stream interrupted after {} retries: {}",
+                        MAX_RETRIES, err
+                    )
+                    .into());
+                }
+                let delay = Duration::from_secs(INITIAL_BACKOFF_SECS * (1 << (attempt - 1)));
+                print!("\r\x1b[2K");
+                eprintln!(
+                    "Stream dropped at {} ({}). Resuming in {}s ({}/{})...",
+                    format_bytes_compact(downloaded),
+                    err,
+                    delay.as_secs(),
+                    attempt,
+                    MAX_RETRIES
+                );
+                sleep(delay).await;
+            }
         }
     }
-
-    writer.flush().await?;
-
-    let elapsed = start_time.elapsed().as_secs_f64();
-    let avg_speed = if elapsed > 0.0 {
-        (downloaded - start) as f64 / elapsed
-    } else {
-        0.0
-    };
-    render_progress(downloaded, total_size.or(Some(downloaded)), avg_speed);
-
-    println!("\nDownload complete in {:.2}s!", elapsed);
-
-    Ok(())
 }
