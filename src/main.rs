@@ -1,10 +1,10 @@
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_LENGTH, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
@@ -23,7 +23,7 @@ fn terminal_width() -> usize {
             return winsize.ws_col as usize;
         }
     }
-    45
+    80
 }
 
 fn truncate_middle(text: &str, max_cols: usize) -> String {
@@ -98,10 +98,59 @@ fn extract_filename(url: &str) -> Option<&str> {
     without_query.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
+fn resolve_output_path(
+    url: &str,
+    raw_path: Option<&str>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    match raw_path {
+        Some(p) => {
+            let path = PathBuf::from(p);
+            let ends_with_sep = p.ends_with('/') || p.ends_with(std::path::MAIN_SEPARATOR);
+            if ends_with_sep || path.is_dir() {
+                let name = extract_filename(url).ok_or(
+                    "output path is a directory and filename could not be inferred from URL",
+                )?;
+                Ok(path.join(name))
+            } else {
+                Ok(path)
+            }
+        }
+        None => {
+            let name = extract_filename(url).ok_or("could not infer filename from URL")?;
+            Ok(PathBuf::from(name))
+        }
+    }
+}
+
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_str) = header_val.split_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
 fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
+}
+
+async fn backoff_or_fail(
+    attempt: &mut u32,
+    message: &str,
+    action_label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    *attempt += 1;
+    if *attempt > MAX_RETRIES {
+        return Err(format!("{} after {} retries", message, MAX_RETRIES).into());
+    }
+    let multiplier = 1u64.checked_shl(*attempt - 1).unwrap_or(u64::MAX);
+    let delay_secs = INITIAL_BACKOFF_SECS.saturating_mul(multiplier);
+    print!("\r\x1b[2K");
+    eprintln!(
+        "{}. {} in {}s ({}/{})...",
+        message, action_label, delay_secs, *attempt, MAX_RETRIES
+    );
+    sleep(Duration::from_secs(delay_secs)).await;
+    Ok(())
 }
 
 fn print_usage() {
@@ -118,6 +167,7 @@ fn print_usage() {
     eprintln!("Examples:");
     eprintln!("  rget https://example.com/file.zip");
     eprintln!("  rget https://example.com/file.zip ./downloads/archive.zip");
+    eprintln!("  rget https://example.com/file.zip ./downloads/");
     eprintln!();
 }
 
@@ -173,7 +223,7 @@ fn render_progress(downloaded: u64, total_size: Option<u64>, speed: f64) {
     let _ = io::stdout().flush();
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     if let Err(err) = run().await {
         eprintln!("\nError: {}", err);
@@ -205,22 +255,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let url = &args[1];
-
-    let path = if args.len() >= 3 {
-        args[2].clone()
-    } else {
-        match extract_filename(url) {
-            Some(name) => name.to_string(),
-            None => {
-                eprintln!("Please provide an explicit output path.");
-                print_usage();
-                return Err("could not infer filename from URL".into());
-            }
+    let path_obj = match resolve_output_path(url, args.get(2).map(String::as_str)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Please provide a valid output path.");
+            print_usage();
+            return Err(e);
         }
     };
 
-    let path_obj = Path::new(&path);
-    let initial_start = fs::metadata(path_obj).await.map(|m| m.len()).unwrap_or(0);
+    let mut initial_start = match fs::metadata(&path_obj).await {
+        Ok(meta) if meta.is_file() => meta.len(),
+        Ok(_) => {
+            return Err(format!("'{}' exists and is not a regular file", path_obj.display()).into());
+        }
+        Err(_) => 0,
+    };
     let mut downloaded = initial_start;
 
     let width = terminal_width();
@@ -262,20 +312,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let response = match request.send().await {
             Ok(resp) => resp,
             Err(err) => {
-                attempt += 1;
-                if attempt > MAX_RETRIES {
-                    return Err(format!("Failed after {} retries: {}", MAX_RETRIES, err).into());
-                }
-                let delay = Duration::from_secs(INITIAL_BACKOFF_SECS * (1 << (attempt - 1)));
-                print!("\r\x1b[2K");
-                eprintln!(
-                    "Connection error ({}). Retrying in {}s ({}/{})...",
-                    err,
-                    delay.as_secs(),
-                    attempt,
-                    MAX_RETRIES
-                );
-                sleep(delay).await;
+                let msg = format!("Connection error ({})", err);
+                backoff_or_fail(&mut attempt, &msg, "Retrying").await?;
                 continue;
             }
         };
@@ -283,33 +321,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let status = response.status();
 
         if status == StatusCode::RANGE_NOT_SATISFIABLE && downloaded > 0 {
-            println!(
-                "Server reports file is already completely downloaded ({}).",
-                format_bytes_compact(downloaded)
-            );
-            return Ok(());
+            let remote_total = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total);
+
+            match remote_total {
+                Some(total) if total == downloaded => {
+                    println!(
+                        "Server reports file is already completely downloaded ({}).",
+                        format_bytes_compact(downloaded)
+                    );
+                    return Ok(());
+                }
+                Some(total) => {
+                    println!(
+                        "Local file size ({}) does not match remote size ({}); restarting from byte 0.",
+                        format_bytes_compact(downloaded),
+                        format_bytes_compact(total)
+                    );
+                    downloaded = 0;
+                    initial_start = 0;
+                    continue;
+                }
+                None => {
+                    println!(
+                        "Server rejected range request (HTTP 416) without Content-Range; restarting from byte 0."
+                    );
+                    downloaded = 0;
+                    initial_start = 0;
+                    continue;
+                }
+            }
         }
 
         if !status.is_success() {
             if is_retryable_status(status) {
-                attempt += 1;
-                if attempt > MAX_RETRIES {
-                    return Err(format!(
-                        "Server returned HTTP {} after {} retries",
-                        status, MAX_RETRIES
-                    )
-                    .into());
-                }
-                let delay = Duration::from_secs(INITIAL_BACKOFF_SECS * (1 << (attempt - 1)));
-                print!("\r\x1b[2K");
-                eprintln!(
-                    "Server returned HTTP {}. Retrying in {}s ({}/{})...",
-                    status,
-                    delay.as_secs(),
-                    attempt,
-                    MAX_RETRIES
-                );
-                sleep(delay).await;
+                let msg = format!("Server returned HTTP {}", status);
+                backoff_or_fail(&mut attempt, &msg, "Retrying").await?;
                 continue;
             }
             return Err(format!("Server returned HTTP {}", status).into());
@@ -319,6 +369,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if downloaded > 0 && status == StatusCode::OK {
             println!("Server does not support resume (HTTP 200); restarting from byte 0.");
             downloaded = 0;
+            initial_start = 0;
             should_truncate = true;
         }
 
@@ -340,7 +391,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             open_opts.append(true);
         }
 
-        let file = open_opts.open(path_obj).await?;
+        let file = open_opts.open(&path_obj).await?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
         let mut last_ui_update = Instant::now();
@@ -353,9 +404,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let stream_result: Result<(), reqwest::Error> = loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    if let Err(io_err) = writer.write_all(&chunk).await {
-                        return Err(io_err.into());
-                    }
+                    writer.write_all(&chunk).await?;
                     let chunk_len = chunk.len() as u64;
                     downloaded += chunk_len;
                     bytes_this_attempt += chunk_len;
@@ -404,25 +453,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             Err(err) => {
-                attempt += 1;
-                if attempt > MAX_RETRIES {
-                    return Err(format!(
-                        "Stream interrupted after {} retries: {}",
-                        MAX_RETRIES, err
-                    )
-                    .into());
-                }
-                let delay = Duration::from_secs(INITIAL_BACKOFF_SECS * (1 << (attempt - 1)));
-                print!("\r\x1b[2K");
-                eprintln!(
-                    "Stream dropped at {} ({}). Resuming in {}s ({}/{})...",
+                let msg = format!(
+                    "Stream dropped at {} ({})",
                     format_bytes_compact(downloaded),
-                    err,
-                    delay.as_secs(),
-                    attempt,
-                    MAX_RETRIES
+                    err
                 );
-                sleep(delay).await;
+                backoff_or_fail(&mut attempt, &msg, "Resuming").await?;
             }
         }
     }
