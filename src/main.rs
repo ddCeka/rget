@@ -98,6 +98,20 @@ fn extract_filename(url: &str) -> Option<&str> {
     without_query.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
+fn validate_url(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| format!("invalid URL '{}': must start with http:// or https://", url))?;
+
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err(format!("invalid URL '{}': missing host", url).into());
+    }
+
+    Ok(())
+}
+
 fn resolve_output_path(
     url: &str,
     raw_path: Option<&str>,
@@ -244,17 +258,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = env::args().collect();
 
-    if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
+    if args.len() < 2
+        || matches!(
+            args[1].to_ascii_lowercase().as_str(),
+            "--help" | "-h" | "help"
+        )
+    {
         print_usage();
         return Ok(());
     }
 
-    if args[1] == "--version" || args[1] == "-V" {
+    if matches!(
+        args[1].to_ascii_lowercase().as_str(),
+        "--version" | "-v" | "version"
+    ) {
         println!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
     let url = &args[1];
+    if let Err(e) = validate_url(url) {
+        print_usage();
+        return Err(e);
+    }
+
     let path_obj = match resolve_output_path(url, args.get(2).map(String::as_str)) {
         Ok(p) => p,
         Err(e) => {
