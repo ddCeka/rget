@@ -22,6 +22,28 @@ fn terminal_width() -> usize {
     45
 }
 
+fn truncate_middle(text: &str, max_cols: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_cols {
+        return text.to_string();
+    }
+    if max_cols <= 3 {
+        return ".".repeat(max_cols);
+    }
+
+    let available = max_cols - 1;
+    let head_len = available / 2;
+    let tail_len = available - head_len;
+
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text
+        .chars()
+        .skip(char_count.saturating_sub(tail_len))
+        .collect();
+
+    format!("{}…{}", head, tail)
+}
+
 fn format_bytes_compact(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -79,9 +101,13 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  rget <url> [output_path]");
     eprintln!();
+    eprintln!("Options:");
+    eprintln!("  -h, --help     Show this help message");
+    eprintln!("  -V, --version  Show version information");
+    eprintln!();
     eprintln!("Examples:");
     eprintln!("  rget https://example.com");
-    eprintln!("  rget https://example.com ./downloads/file");
+    eprintln!("  rget https://example.com ./downloads/archive.tar.gz");
     eprintln!();
 }
 
@@ -125,13 +151,13 @@ fn render_progress(downloaded: u64, total_size: Option<u64>, speed: f64) {
                 );
                 print!(
                     "{}",
-                    &ultra_compact[..ultra_compact.len().min(width.saturating_sub(1))]
+                    truncate_middle(&ultra_compact, width.saturating_sub(1))
                 );
             }
         }
         _ => {
             let line = format!("{} | {}", format_bytes_compact(downloaded), speed_str);
-            print!("{}", &line[..line.len().min(width.saturating_sub(1))]);
+            print!("{}", truncate_middle(&line, width.saturating_sub(1)));
         }
     }
     let _ = io::stdout().flush();
@@ -154,6 +180,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if args[1] == "--version" || args[1] == "-V" {
+        println!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     let url = &args[1];
 
     let path = if args.len() >= 3 {
@@ -172,11 +203,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let path_obj = Path::new(&path);
     let mut start = fs::metadata(path_obj).await.map(|m| m.len()).unwrap_or(0);
 
-    println!("Starting download from: {}", url);
+    let width = terminal_width();
+    println!("From: {}", truncate_middle(url, width.saturating_sub(6)));
     if start > 0 {
         println!(
-            "Found existing file ({} bytes), attempting resume...",
-            start
+            "Found existing file ({}), attempting resume...",
+            format_bytes_compact(start)
         );
     }
 
@@ -190,7 +222,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         request = request.header(RANGE, format!("bytes={}-", start));
     }
 
-    let response = request.send().await?;
+    let mut response = request.send().await?;
     let status = response.status();
 
     if status == StatusCode::RANGE_NOT_SATISFIABLE && start > 0 {
@@ -222,6 +254,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let total_size = content_length.map(|len| start + len);
 
+    if let Some(parent) = path_obj.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).await?;
+    }
+
     let mut open_opts = OpenOptions::new();
     open_opts.create(true).write(true);
     if should_truncate || start == 0 {
@@ -233,7 +271,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let file = open_opts.open(path_obj).await?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
-    println!("Saving to: {}", path_obj.display());
+    let width = terminal_width();
+    let display_path = path_obj.display().to_string();
+    println!(
+        "Saving to: {}",
+        truncate_middle(&display_path, width.saturating_sub(11))
+    );
 
     let mut downloaded = start;
     let start_time = Instant::now();
@@ -242,7 +285,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_downloaded = downloaded;
     let mut current_speed = 0.0;
 
-    let mut response = response;
     while let Some(chunk) = response.chunk().await? {
         writer.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
