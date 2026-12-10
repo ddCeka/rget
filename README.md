@@ -1,15 +1,16 @@
 # Rget
 
-A simple downloader written in Rust. `rget` allows you to download files from the internet with resume support and real-time progress display.
+A simple downloader written in Rust. `rget` allows you to download files from the internet with automatic resume support, retry backoff, and an adaptive real-time terminal progress display.
 
 ---
 
 ## Features
 
-* Resume interrupted downloads
-* Displays download progress, speed, and ETA
-* Lightweight and fast
-* Easy to use from the command line
+* Automatic resume support for interrupted downloads
+* Exponential backoff retries on network errors and transient HTTP failures
+* Adaptive terminal progress bar with compact size, speed, and ETA display
+* Supports saving to a specific file path or directly into a target directory
+* Lightweight single-threaded async runtime
 
 ---
 
@@ -25,6 +26,12 @@ cd rget
 cargo build --release
 ```
 
+To build with vendored OpenSSL (useful for cross-compilation or environments without system TLS libraries):
+
+```bash
+cargo build --release --features vendored-tls
+```
+
 The compiled binary will be located in `target/release/rget`.
 
 ---
@@ -35,6 +42,11 @@ The compiled binary will be located in `target/release/rget`.
 rget <url> [output_path]
 ```
 
+### Options
+
+* `-h, --help` — Show help message
+* `-V, --version` — Show version information
+
 ### Examples
 
 Download a file to the current directory:
@@ -43,10 +55,16 @@ Download a file to the current directory:
 rget https://example.com/file.zip
 ```
 
-Download a file to a specific path:
+Download a file to a specific file path:
 
 ```bash
-rget https://example.com/file.zip ./downloads/file.zip
+rget https://example.com/file.zip ./downloads/archive.zip
+```
+
+Download a file into an existing directory (infers filename from the URL):
+
+```bash
+rget https://example.com/file.zip ./downloads/
 ```
 
 ---
@@ -55,18 +73,18 @@ rget https://example.com/file.zip ./downloads/file.zip
 
 While downloading, `rget` displays:
 
-* Download progress percentage
+* Visual progress bar (automatically adapts to terminal width)
+* Completion percentage
 * Downloaded size / Total size
-* Current download speed
+* Smoothed download speed
 * Estimated time remaining (ETA)
 
 Example:
 
-```
-Starting download from: https://example.com/file.zip
-Starting new download
+```text
+From: https://example.com/file.zip
 Saving to: file.zip
-45.23% (4.5/10.0 MB) 500 KB/s | ETA: 00m:10s
+███████████░░░░░░░░░░░░░  45% 4.5M/10.0M 500K/s 11s
 ```
 
 ---
