@@ -1,13 +1,14 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::process::Command as AsyncCommand;
 
 /// Creates a unique temporary directory for each test so parallel runs never collide.
 fn temp_test_dir(prefix: &str) -> PathBuf {
@@ -65,7 +66,7 @@ fn rget_bin() -> &'static str {
 fn help_subcommand_prints_usage_without_retrying() {
     for flag in ["help", "HELP", "-h", "--help"] {
         let start = Instant::now();
-        let output = Command::new(rget_bin()).arg(flag).output().unwrap();
+        let output = StdCommand::new(rget_bin()).arg(flag).output().unwrap();
         let elapsed = start.elapsed();
 
         assert!(
@@ -94,7 +95,7 @@ fn help_subcommand_prints_usage_without_retrying() {
 #[test]
 fn version_subcommand_prints_version() {
     for flag in ["version", "-V", "--version"] {
-        let output = Command::new(rget_bin()).arg(flag).output().unwrap();
+        let output = StdCommand::new(rget_bin()).arg(flag).output().unwrap();
         assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("rget v"));
@@ -105,7 +106,7 @@ fn version_subcommand_prints_version() {
 fn invalid_url_fails_fast_without_retrying() {
     for bad_input in ["not-a-url", "ftp://example.com/file.zip", "http://"] {
         let start = Instant::now();
-        let output = Command::new(rget_bin()).arg(bad_input).output().unwrap();
+        let output = StdCommand::new(rget_bin()).arg(bad_input).output().unwrap();
         let elapsed = start.elapsed();
 
         assert!(
@@ -147,10 +148,11 @@ async fn downloads_file_to_explicit_path() {
     let dir = temp_test_dir("explicit");
     let out_file = dir.join("output.txt");
 
-    let output = Command::new(rget_bin())
+    let output = AsyncCommand::new(rget_bin())
         .arg(format!("{}/hello.txt", base_url))
         .arg(&out_file)
         .output()
+        .await
         .unwrap();
 
     assert!(
@@ -180,10 +182,11 @@ async fn downloads_file_into_directory_path() {
 
     let dir = temp_test_dir("dir_target");
 
-    let output = Command::new(rget_bin())
+    let output = AsyncCommand::new(rget_bin())
         .arg(format!("{}/nested/inferred.bin?token=123", base_url))
         .arg(&dir)
         .output()
+        .await
         .unwrap();
 
     assert!(
@@ -227,10 +230,11 @@ async fn resumes_partial_download_with_206() {
     let out_file = dir.join("partial.dat");
     fs::write(&out_file, &full_payload[..6]).unwrap();
 
-    let output = Command::new(rget_bin())
+    let output = AsyncCommand::new(rget_bin())
         .arg(format!("{}/partial.dat", base_url))
         .arg(&out_file)
         .output()
+        .await
         .unwrap();
 
     assert!(
@@ -272,10 +276,11 @@ async fn restarts_when_416_content_range_size_mismatches() {
     // Write a stale file that is larger than `fresh_payload`
     fs::write(&out_file, b"STALE_OVERSIZED_LOCAL_FILE_DATA").unwrap();
 
-    let output = Command::new(rget_bin())
+    let output = AsyncCommand::new(rget_bin())
         .arg(format!("{}/stale.txt", base_url))
         .arg(&out_file)
         .output()
+        .await
         .unwrap();
 
     assert!(
@@ -304,10 +309,11 @@ async fn exits_cleanly_when_416_confirms_already_complete() {
     let out_file = dir.join("done.txt");
     fs::write(&out_file, payload).unwrap();
 
-    let output = Command::new(rget_bin())
+    let output = AsyncCommand::new(rget_bin())
         .arg(format!("{}/done.txt", base_url))
         .arg(&out_file)
         .output()
+        .await
         .unwrap();
 
     assert!(
@@ -332,13 +338,20 @@ async fn exits_with_failure_on_404_not_found() {
     let dir = temp_test_dir("not_found");
     let out_file = dir.join("missing.txt");
 
-    let output = Command::new(rget_bin())
+    let output = AsyncCommand::new(rget_bin())
         .arg(format!("{}/missing.txt", base_url))
         .arg(&out_file)
         .output()
+        .await
         .unwrap();
 
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("404"),
+        "expected HTTP 404 error, got: {}",
+        stderr
+    );
     assert!(!out_file.exists());
 
     let _ = fs::remove_dir_all(&dir);
