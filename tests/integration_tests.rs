@@ -130,6 +130,102 @@ fn invalid_url_fails_fast_without_retrying() {
     }
 }
 
+#[test]
+fn invalid_header_fails_fast_without_retrying() {
+    for bad_args in [
+        vec!["-H", "MissingColonHeader", "http://127.0.0.1:9/file.txt"],
+        vec!["--header", "Bad Name: value", "http://127.0.0.1:9/file.txt"],
+        vec!["--header=NoColon", "http://127.0.0.1:9/file.txt"],
+        vec!["http://127.0.0.1:9/file.txt", "-H"],
+    ] {
+        let start = Instant::now();
+        let output = StdCommand::new(rget_bin())
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            !output.status.success(),
+            "expected failure for '{:?}'",
+            bad_args
+        );
+        assert!(
+            elapsed.as_secs() < 1,
+            "invalid header '{:?}' took too long ({:?}), likely triggered retry",
+            bad_args,
+            elapsed
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sends_custom_headers_across_initial_and_resumed_requests() {
+    let full_payload = b"AUTHORIZED_STREAM_DATA";
+    let base_url = spawn_test_server(move |req, req_num| async move {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            lower.contains("authorization: bearer secret-token"),
+            "missing Authorization header in req {}: {}",
+            req_num,
+            req
+        );
+        assert!(
+            lower.contains("x-custom-flag: enabled"),
+            "missing X-Custom-Flag header in req {}: {}",
+            req_num,
+            req
+        );
+
+        if req_num == 0 {
+            format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        } else {
+            assert!(
+                lower.contains("range: bytes=10-"),
+                "missing Range header on resume: {}",
+                req
+            );
+            let rest = &full_payload[10..];
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 10-21/{}\r\nConnection: close\r\n\r\n",
+                rest.len(),
+                full_payload.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(rest.iter().copied())
+            .collect()
+        }
+    })
+    .await;
+
+    let dir = temp_test_dir("custom_headers");
+    let out_file = dir.join("secret.bin");
+    fs::write(&out_file, &full_payload[..10]).unwrap();
+
+    let output = AsyncCommand::new(rget_bin())
+        .arg("-H")
+        .arg("Authorization: Bearer secret-token")
+        .arg("--header=X-Custom-Flag: enabled")
+        .arg(format!("{}/secret.bin", base_url))
+        .arg(&out_file)
+        .output()
+        .await
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&out_file).unwrap(), full_payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn downloads_file_to_explicit_path() {
     let payload = b"Hello, rget integration test!";

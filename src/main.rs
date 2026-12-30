@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, HeaderName, HeaderValue, RANGE};
 use reqwest::{Client, StatusCode};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
@@ -174,17 +174,59 @@ fn print_usage() {
     eprintln!("  {}", env!("CARGO_PKG_DESCRIPTION"));
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  rget <url> [output_path]");
+    eprintln!("  rget [options] <url> [output_path]");
     eprintln!();
     eprintln!("Options:");
-    eprintln!("  -h, --help     Show this help message");
-    eprintln!("  -V, --version  Show version information");
+    eprintln!("  -H, --header <header>  Add custom HTTP header (can be used multiple times)");
+    eprintln!("  -h, --help             Show this help message");
+    eprintln!("  -V, --version          Show version information");
     eprintln!();
     eprintln!("Examples:");
     eprintln!("  rget https://example.com/file.zip");
     eprintln!("  rget https://example.com/file.zip ./downloads/archive.zip");
     eprintln!("  rget https://example.com/file.zip ./downloads/");
+    eprintln!("  rget -H \"Authorization: Bearer TOKEN\" https://example.com/file.zip");
     eprintln!();
+}
+
+fn parse_header(raw: &str) -> Result<(HeaderName, HeaderValue), Box<dyn std::error::Error>> {
+    let (name_str, val_str) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid header '{}': expected 'Name: Value'", raw))?;
+    let name = HeaderName::from_bytes(name_str.trim().as_bytes())
+        .map_err(|_| format!("invalid header name '{}'", name_str.trim()))?;
+    let value = HeaderValue::from_str(val_str.trim())
+        .map_err(|_| format!("invalid header value for '{}'", name))?;
+    Ok((name, value))
+}
+
+type ParsedArgs = (String, Option<String>, Vec<(HeaderName, HeaderValue)>);
+
+fn parse_args() -> Result<ParsedArgs, Box<dyn std::error::Error>> {
+    let mut headers = Vec::new();
+    let mut positional = Vec::new();
+    let mut iter = env::args().skip(1);
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-H" | "--header" => {
+                let raw = iter.next().ok_or("missing value for --header")?;
+                headers.push(parse_header(&raw)?);
+            }
+            _ if arg.starts_with("--header=") => {
+                headers.push(parse_header(&arg["--header=".len()..])?);
+            }
+            _ => positional.push(arg),
+        }
+    }
+
+    let mut pos_iter = positional.into_iter();
+    let url = pos_iter.next().ok_or("missing URL")?;
+    let output = pos_iter.next();
+    if pos_iter.next().is_some() {
+        return Err("too many positional arguments".into());
+    }
+    Ok((url, output, headers))
 }
 
 fn render_progress(downloaded: u64, total_size: Option<u64>, speed: f64) {
@@ -281,13 +323,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let url = &args[1];
+    let (url, raw_output, headers) = match parse_args() {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            print_usage();
+            return Err(e);
+        }
+    };
+    let url = &url;
     if let Err(e) = validate_url(url) {
         print_usage();
         return Err(e);
     }
 
-    let path_obj = match resolve_output_path(url, args.get(2).map(String::as_str)) {
+    let path_obj = match resolve_output_path(url, raw_output.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("Please provide a valid output path.");
@@ -339,6 +388,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let mut request = client.get(url);
+        for (name, value) in &headers {
+            request = request.header(name, value);
+        }
         if downloaded > 0 {
             request = request.header(RANGE, format!("bytes={}-", downloaded));
         }
