@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -15,12 +15,14 @@ const INITIAL_BACKOFF_SECS: u64 = 2;
 
 fn terminal_width() -> usize {
     #[cfg(unix)]
-    unsafe {
-        let mut winsize: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut winsize) == 0
-            && winsize.ws_col > 0
-        {
-            return winsize.ws_col as usize;
+    if io::stdout().is_terminal() {
+        unsafe {
+            let mut winsize: libc::winsize = std::mem::zeroed();
+            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut winsize) == 0
+                && winsize.ws_col > 0
+            {
+                return winsize.ws_col as usize;
+            }
         }
     }
     80
@@ -201,36 +203,39 @@ fn render_progress(downloaded: u64, total_size: Option<u64>, speed: f64) {
                 f64::INFINITY
             };
 
-            let stats = format!(
-                "{:>3}% {}/{} {} {}",
-                percent,
+            let left = format!(
+                " {}/{} {} {}",
                 format_bytes_compact(downloaded),
                 format_bytes_compact(total),
                 speed_str,
                 format_eta_compact(eta)
             );
+            let right = format!(" {:>3}%", percent);
 
-            let overhead = stats.len() + 2;
+            let overhead = left.len() + right.len() + 3;
             if width > overhead + 6 {
-                let bar_width = (width - overhead).min(24);
+                let bar_width = width - overhead;
                 let filled = (ratio * bar_width as f64).round() as usize;
                 let empty = bar_width.saturating_sub(filled);
-                print!("{}{} {}", "█".repeat(filled), "░".repeat(empty), stats);
+                print!(
+                    "{} [{}{}]{}",
+                    left,
+                    "#".repeat(filled),
+                    "-".repeat(empty),
+                    right
+                );
             } else {
-                let ultra_compact = format!(
+                let compact = format!(
                     "{:>3}% {} {}",
                     percent,
                     format_bytes_compact(downloaded),
                     speed_str
                 );
-                print!(
-                    "{}",
-                    truncate_middle(&ultra_compact, width.saturating_sub(1))
-                );
+                print!("{}", truncate_middle(&compact, width.saturating_sub(1)));
             }
         }
         _ => {
-            let line = format!("{} | {}", format_bytes_compact(downloaded), speed_str);
+            let line = format!(" {} | {}", format_bytes_compact(downloaded), speed_str);
             print!("{}", truncate_middle(&line, width.saturating_sub(1)));
         }
     }
@@ -328,7 +333,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .read_timeout(Duration::from_secs(30))
         .build()?;
 
-    let start_time = Instant::now();
+    let mut start_time = Instant::now();
     let mut total_size: Option<u64> = None;
     let mut attempt: u32 = 0;
 
@@ -372,6 +377,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     downloaded = 0;
                     initial_start = 0;
+                    start_time = Instant::now();
                     continue;
                 }
                 None => {
@@ -380,6 +386,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     downloaded = 0;
                     initial_start = 0;
+                    start_time = Instant::now();
                     continue;
                 }
             }
@@ -399,6 +406,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Server does not support resume (HTTP 200); restarting from byte 0.");
             downloaded = 0;
             initial_start = 0;
+            start_time = Instant::now();
             should_truncate = true;
         }
 
@@ -410,6 +418,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Some(len) = content_length {
             total_size = Some(downloaded + len);
+        } else if status == StatusCode::PARTIAL_CONTENT {
+            total_size = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total);
         }
 
         let mut open_opts = OpenOptions::new();
@@ -466,10 +480,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        writer.flush().await?;
-
         match stream_result {
             Ok(()) => {
+                writer.flush().await?;
                 let elapsed = start_time.elapsed().as_secs_f64();
                 let session_bytes = downloaded.saturating_sub(initial_start);
                 let avg_speed = if elapsed > 0.0 {
@@ -482,6 +495,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             Err(err) => {
+                let _ = writer.flush().await;
+                drop(writer);
+                downloaded = fs::metadata(&path_obj).await.map(|m| m.len()).unwrap_or(0);
                 let msg = format!(
                     "Stream dropped at {} ({})",
                     format_bytes_compact(downloaded),
