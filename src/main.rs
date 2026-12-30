@@ -306,19 +306,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2
-        || matches!(
-            args[1].to_ascii_lowercase().as_str(),
-            "--help" | "-h" | "help"
-        )
+        || matches!(args[1].as_str(), "-h" | "--help")
+        || args[1].eq_ignore_ascii_case("help")
     {
         print_usage();
         return Ok(());
     }
 
-    if matches!(
-        args[1].to_ascii_lowercase().as_str(),
-        "--version" | "-v" | "version"
-    ) {
+    if matches!(args[1].as_str(), "-V" | "--version") || args[1].eq_ignore_ascii_case("version") {
         println!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
